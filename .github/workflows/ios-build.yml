@@ -1,193 +1,84 @@
 name: iOS build
-
 on:
-  push:
-    branches:
-      - main
-  pull_request:
   workflow_dispatch:
-
-permissions:
-  contents: read
-
+  push:
+    branches: [main]
+env:
+  XCODE: ${{ vars.XCODE_VERSION || 'latest-stable' }}
+  SCHEME: ${{ vars.SCHEME || 'FOLLOWR' }}
+  CONFIG: ${{ vars.CONFIGURATION || 'Release' }}
+  BUNDLE_ID: ${{ vars.BUNDLE_ID || 'com.example.followr' }}
+  METHOD: ${{ vars.EXPORT_METHOD || 'release-testing' }}
+  TEAM: ${{ vars.TEAM_ID }}
+  PROFILE: ${{ vars.PROFILE_NAME }}
+  IDENTITY: ${{ vars.SIGN_IDENTITY || 'Apple Distribution' }}
+  P12: ${{ secrets.P12_BASE64 }}
+  P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+  PROFILE_B64: ${{ secrets.PROFILE_BASE64 }}
 jobs:
   build:
     runs-on: macos-15
-    env:
-      PROJECT_PATH: FOLLOWR/FOLLOWR/FOLLOWR.xcodeproj
-      SCHEME: ${{ vars.SCHEME || 'FOLLOWR' }}
-      CONFIGURATION: ${{ vars.CONFIGURATION || 'Release' }}
-      BUNDLE_ID: ${{ vars.BUNDLE_ID || 'com.example.followr' }}
-      TEAM_ID: ${{ vars.TEAM_ID }}
-      PROFILE_NAME: ${{ vars.PROFILE_NAME }}
-      EXPORT_METHOD: ${{ vars.EXPORT_METHOD || 'debugging' }}
-      SIGN_IDENTITY: ${{ vars.SIGN_IDENTITY || 'Apple Development' }}
-      XCODE_VERSION: ${{ vars.XCODE_VERSION }}
+    defaults:
+      run:
+        working-directory: FOLLOWR/FOLLOWR
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Select Xcode version
-        if: ${{ vars.XCODE_VERSION != '' }}
-        shell: bash
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: ${{ env.XCODE }}
+      - name: Resolve packages
+        run: xcodebuild -resolvePackageDependencies -project FOLLOWR.xcodeproj -scheme "$SCHEME"
+      - name: Test
         run: |
-          set -euo pipefail
-          developer_dir="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
-          if [[ ! -d "$developer_dir" ]]; then
-            echo "::error::Xcode ${XCODE_VERSION} is not installed on this runner."
-            exit 1
+          set -o pipefail
+          mkdir -p logs
+          ID=$(xcrun simctl list devices available -j | jq -r '[.devices|to_entries[]|select(.key|contains("iOS"))|.value[]|select(.name|startswith("iPhone"))][0].udid')
+          xcodebuild test -project FOLLOWR.xcodeproj -scheme "$SCHEME" -destination "id=$ID" CODE_SIGNING_ALLOWED=NO | tee logs/test.log
+      - name: Archive
+        run: |
+          set -o pipefail
+          if [ -n "$P12" ]; then
+            echo "$P12" | base64 -d > "$RUNNER_TEMP/c.p12"
+            security create-keychain -p tmp build.keychain
+            security set-keychain-settings -lut 3600 build.keychain
+            security unlock-keychain -p tmp build.keychain
+            security import "$RUNNER_TEMP/c.p12" -k build.keychain -P "$P12_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k tmp build.keychain >/dev/null
+            security list-keychains -d user -s build.keychain login.keychain
+            for d in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+              mkdir -p "$d"; echo "$PROFILE_B64" | base64 -d > "$d/followr.mobileprovision"
+            done
+            SIGN=(APP_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$TEAM" APP_PROFILE="$PROFILE" CODE_SIGN_IDENTITY="$IDENTITY")
+          else
+            echo "::warning::No signing secrets: building an UNSIGNED IPA. Sign it before installing."
+            SIGN=(CODE_SIGNING_ALLOWED=NO)
           fi
-          sudo xcode-select --switch "$developer_dir"
-
-      - name: Resolve Swift packages
-        run: xcodebuild -resolvePackageDependencies -project "$PROJECT_PATH" -scheme "$SCHEME"
-
-      - name: Run iOS tests
-        shell: bash
+          xcodebuild archive -project FOLLOWR.xcodeproj -scheme "$SCHEME" -configuration "$CONFIG" \
+            -destination 'generic/platform=iOS' -archivePath build/app.xcarchive APP_BUNDLE_ID="$BUNDLE_ID" "${SIGN[@]}" | tee logs/archive.log
+      - name: Export IPA
         run: |
-          set -euo pipefail
-          mkdir -p build-logs
-          device_id="$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name | startswith("iPhone"))][0].udid // empty')"
-          if [[ -z "$device_id" ]]; then
-            echo "::error::No available iPhone simulator was found."
-            exit 1
+          set -o pipefail
+          mkdir -p out
+          if [ -n "$P12" ]; then
+            P=build/export.plist
+            plutil -create xml1 $P
+            plutil -insert method -string "$METHOD" $P
+            plutil -insert teamID -string "$TEAM" $P
+            plutil -insert signingStyle -string manual $P
+            /usr/libexec/PlistBuddy -c "Add :provisioningProfiles dict" -c "Add :provisioningProfiles:$BUNDLE_ID string $PROFILE" $P
+            xcodebuild -exportArchive -archivePath build/app.xcarchive -exportPath out -exportOptionsPlist $P | tee logs/export.log
+          else
+            mkdir -p build/Payload
+            cp -R build/app.xcarchive/Products/Applications/*.app build/Payload/
+            (cd build && zip -qry ../out/FOLLOWR-unsigned.ipa Payload)
           fi
-          xcodebuild test \
-            -project "$PROJECT_PATH" \
-            -scheme "$SCHEME" \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,id=$device_id" \
-            CODE_SIGNING_ALLOWED=NO \
-            2>&1 | tee build-logs/tests.log
-
-      - name: Check signing configuration
-        id: signing
-        shell: bash
-        env:
-          P12_BASE64: ${{ secrets.P12_BASE64 }}
-          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
-          PROFILE_BASE64: ${{ secrets.PROFILE_BASE64 }}
-        run: |
-          set -euo pipefail
-          configured=false
-          if [[ -n "$P12_BASE64" && -n "$P12_PASSWORD" && -n "$PROFILE_BASE64" &&
-                -n "$TEAM_ID" && -n "$PROFILE_NAME" ]]; then
-            configured=true
-          elif [[ -n "$P12_BASE64" || -n "$P12_PASSWORD" || -n "$PROFILE_BASE64" ||
-                  -n "$TEAM_ID" || -n "$PROFILE_NAME" ]]; then
-            echo "::error::Configure P12_BASE64, P12_PASSWORD, PROFILE_BASE64, TEAM_ID, and PROFILE_NAME together."
-            exit 1
-          fi
-          echo "configured=$configured" >> "$GITHUB_OUTPUT"
-
-      - name: Import signing certificate and profile
-        if: ${{ steps.signing.outputs.configured == 'true' }}
-        shell: bash
-        env:
-          P12_BASE64: ${{ secrets.P12_BASE64 }}
-          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
-          PROFILE_BASE64: ${{ secrets.PROFILE_BASE64 }}
-        run: |
-          set -euo pipefail
-          keychain="$RUNNER_TEMP/build.keychain-db"
-          profile_path="$HOME/Library/MobileDevice/Provisioning Profiles"
-          mkdir -p "$profile_path"
-          echo -n "$P12_BASE64" | base64 -D > "$RUNNER_TEMP/signing.p12"
-          echo -n "$PROFILE_BASE64" | base64 -D > "$RUNNER_TEMP/profile.mobileprovision"
-          security create-keychain -p "$P12_PASSWORD" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$P12_PASSWORD" "$keychain"
-          security import "$RUNNER_TEMP/signing.p12" \
-            -P "$P12_PASSWORD" \
-            -A \
-            -t cert \
-            -f pkcs12 \
-            -k "$keychain"
-          security list-keychains -d user -s "$keychain" login.keychain-db
-          security set-key-partition-list \
-            -S apple-tool:,apple:,codesign: \
-            -s \
-            -k "$P12_PASSWORD" \
-            "$keychain"
-          profile_uuid="$(/usr/libexec/PlistBuddy -c 'Print UUID' \
-            <(security cms -D -i "$RUNNER_TEMP/profile.mobileprovision"))"
-          cp "$RUNNER_TEMP/profile.mobileprovision" "$profile_path/$profile_uuid.mobileprovision"
-
-      - name: Archive and export signed IPA
-        if: ${{ steps.signing.outputs.configured == 'true' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p build-logs
-          xcodebuild archive \
-            -project "$PROJECT_PATH" \
-            -scheme "$SCHEME" \
-            -configuration "$CONFIGURATION" \
-            -destination "generic/platform=iOS" \
-            -archivePath "$RUNNER_TEMP/FOLLOWR.xcarchive" \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="$SIGN_IDENTITY" \
-            DEVELOPMENT_TEAM="$TEAM_ID" \
-            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
-            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
-            2>&1 | tee build-logs/archive.log
-          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>method</key>
-            <string>${EXPORT_METHOD}</string>
-            <key>signingStyle</key>
-            <string>manual</string>
-            <key>teamID</key>
-            <string>${TEAM_ID}</string>
-            <key>provisioningProfiles</key>
-            <dict>
-              <key>${BUNDLE_ID}</key>
-              <string>${PROFILE_NAME}</string>
-            </dict>
-          </dict>
-          </plist>
-          PLIST
-          xcodebuild -exportArchive \
-            -archivePath "$RUNNER_TEMP/FOLLOWR.xcarchive" \
-            -exportPath "$RUNNER_TEMP/export" \
-            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
-            2>&1 | tee build-logs/export.log
-          mkdir -p artifacts
-          cp "$RUNNER_TEMP/export/"*.ipa artifacts/FOLLOWR.ipa
-
-      - name: Archive and package unsigned IPA
-        if: ${{ steps.signing.outputs.configured == 'false' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p build-logs artifacts "$RUNNER_TEMP/unsigned/Payload"
-          xcodebuild archive \
-            -project "$PROJECT_PATH" \
-            -scheme "$SCHEME" \
-            -configuration "$CONFIGURATION" \
-            -destination "generic/platform=iOS" \
-            -archivePath "$RUNNER_TEMP/FOLLOWR.xcarchive" \
-            CODE_SIGNING_ALLOWED=NO \
-            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
-            2>&1 | tee build-logs/archive.log
-          cp -R "$RUNNER_TEMP/FOLLOWR.xcarchive/Products/Applications/FOLLOWR.app" \
-            "$RUNNER_TEMP/unsigned/Payload/FOLLOWR.app"
-          (cd "$RUNNER_TEMP/unsigned" && /usr/bin/zip -qr "$GITHUB_WORKSPACE/artifacts/FOLLOWR.ipa" Payload)
-
-      - name: Upload IPA
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: FOLLOWR-ipa
-          path: artifacts/FOLLOWR.ipa
+          path: FOLLOWR/FOLLOWR/out/*.ipa
           if-no-files-found: error
-
-      - name: Upload build logs
-        if: ${{ always() && hashFiles('build-logs/**') != '' }}
+      - if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: build-logs
-          path: build-logs/
-          if-no-files-found: warn
+          path: FOLLOWR/FOLLOWR/logs/
